@@ -1,1 +1,1 @@
-python d:/supercollider/tools/cmake_gen/generate_server_plugin_cmake.py -P "OpenGLTest" -p "plugins/OpenGLTest" -a "Aleksandar Koruga"
+python PATH_TO_SUPERCOLLIDER/tools/cmake_gen/generate_server_plugin_cmake.py -P "OpenGLTest" -p "plugins/OpenGLTest" -a "Aleksandar Koruga"

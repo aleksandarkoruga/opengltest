@@ -9,7 +9,7 @@
 cmake_minimum_required(VERSION 3.5)
 set(project_name "OpenGLTest")
 set(CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake_modules ${CMAKE_MODULE_PATH})
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 
 ####################################################################################################
 # load modules
@@ -67,7 +67,31 @@ endif()
 set(OpenGLTest_cpp_files
     plugins/OpenGLTest/OpenGLTest.cpp
     plugins/OpenGLTest/OpenGLTest.hpp
+    plugins/OpenGLTest/GraphicsEngine.cpp
+    plugins/OpenGLTest/GraphicsEngine.h
+    plugins/OpenGLTest/GLWindow.cpp
+    plugins/OpenGLTest/GLWindow.hpp
+    plugins/OpenGLTest/headers.h
+    plugins/OpenGLTest/SCGraphics.hpp
+    plugins/OpenGLTest/Shader.cpp
+    plugins/OpenGLTest/Shader.hpp
 )
+
+# OPENGL
+# Linux: libepoxy (GL loader) + X11/GLX for the window; nothing else to install on most desktops.
+# Windows / macOS: glad + GLFW as before, point the cache variables at your copies.
+if(UNIX AND NOT APPLE)
+    set(OPENGLTEST_USE_X11 ON)
+    find_package(X11 REQUIRED)
+    find_path(EPOXY_INCLUDE_DIR epoxy/gl.h REQUIRED)
+    find_library(EPOXY_LIBRARY epoxy REQUIRED)
+else()
+    set(OPENGLTEST_USE_X11 OFF)
+    set(GLAD_DIR "PATH_TO_GLAD" CACHE PATH "glad (generated loader) folder with include/ and src/glad.c")
+    set(GLFW_DIR "PATH_TO_GLFW" CACHE PATH "GLFW folder with include/ and lib-vc2019/")
+    list(APPEND OpenGLTest_cpp_files ${GLAD_DIR}/src/glad.c)
+endif()
+
 set(OpenGLTest_sc_files
     plugins/OpenGLTest/OpenGLTest.sc
 )
@@ -76,55 +100,39 @@ set(OpenGLTest_schelp_files
 )
 
 sc_add_server_plugin(
-    "OpenGLTest/OpenGLTest" # desination directory
+    "OpenGLTest" # desination directory: shaders are found at Platform.userExtensionDir/OpenGLTest
     "OpenGLTest" # target name
     "${OpenGLTest_cpp_files}"
     "${OpenGLTest_sc_files}"
     "${OpenGLTest_schelp_files}"
 )
 
-# OPENGL
+foreach(target OpenGLTest_scsynth OpenGLTest_supernova)
+    if(NOT TARGET ${target})
+        continue()
+    endif()
+    if(OPENGLTEST_USE_X11)
+        target_compile_definitions(${target} PRIVATE SCGRAPHICS_X11)
+        target_include_directories(${target} PRIVATE ${EPOXY_INCLUDE_DIR})
+        target_link_libraries(${target} PRIVATE ${EPOXY_LIBRARY} X11::X11)
+    else()
+        target_include_directories(${target} PRIVATE ${GLAD_DIR}/include ${GLFW_DIR}/include)
+        if(WIN32)
+            target_link_directories(${target} PRIVATE ${GLFW_DIR}/lib-vc2019)
+            target_link_libraries(${target} PRIVATE glfw3.lib opengl32)
+        else()
+            target_link_libraries(${target} PRIVATE glfw "-framework OpenGL")
+        endif()
+    endif()
+endforeach()
 
-# Include GLM, GLFW, GLEW, GLUT libraries
-
-# Include directories
-target_include_directories(OpenGLTest PRIVATE
-    PATH_TO_GLM
-    PATH_TO_GLFW/include
-    PATH_TO_GLEW/include
-    PATH_TO_GLUT/include
-)
-
-# Link directories
-target_link_directories(OpenGLTest PRIVATE
-    PATH_TO_GLFW/lib
-    PATH_TO_GLEW/lib
-    PATH_TO_GLUT/lib
-)
-
-# Platform-specific linking
-if(WIN32)
-    # Windows-specific libraries
-    target_link_libraries(OpenGLTest PRIVATE 
-        glfw3.lib 
-        glew32.lib 
-        glut
-    )
-elseif(UNIX AND NOT APPLE)
-    # Linux-specific libraries
-    target_link_libraries(OpenGLTest PRIVATE 
-        glfw 
-        GLEW 
-        GLUT
-    )
-elseif(APPLE)
-    # macOS-specific libraries
-    target_link_libraries(OpenGLTest PRIVATE 
-        glfw 
-        GLEW 
-        GLUT
-    )
-endif()
+# default shader set at the top of the install folder, the raymarching set in raymarch/
+install(FILES
+    plugins/OpenGLTest/shader.vert plugins/OpenGLTest/shader.frag
+    plugins/OpenGLTest/post.vert plugins/OpenGLTest/post.frag
+    plugins/OpenGLTest/opengl.scd
+    DESTINATION OpenGLTest)
+install(DIRECTORY plugins/OpenGLTest/raymarch DESTINATION OpenGLTest)
 
 # End target OpenGLTest
 ####################################################################################################

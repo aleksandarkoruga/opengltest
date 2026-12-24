@@ -33,26 +33,17 @@ public:
 	void CommitData();
 	void ReleaseResources()
 	{
-		if (GetShaderProgram())
-			glDeleteProgram(GetShaderProgram());
-		if (m_vertexShader)
-			glDeleteShader(m_vertexShader);
-		if (m_fragmentShader)
-			glDeleteShader(m_fragmentShader);
+		if (m_shaderProgram) { glDeleteProgram(m_shaderProgram); m_shaderProgram = 0; }
+		if (m_vertexShader) { glDeleteShader(m_vertexShader); m_vertexShader = 0; }
+		if (m_fragmentShader) { glDeleteShader(m_fragmentShader); m_fragmentShader = 0; }
 
-
-		if (GetPostProcessShaderProgram())
-			glDeleteProgram(GetPostProcessShaderProgram());
-		if (m_vertexPostShader)
-			glDeleteShader(m_vertexPostShader);
-		if (m_fragmentShader)
-			glDeleteShader(m_fragmentPostShader);
-
-
+		if (m_shaderPostProgram) { glDeleteProgram(m_shaderPostProgram); m_shaderPostProgram = 0; }
+		if (m_vertexPostShader) { glDeleteShader(m_vertexPostShader); m_vertexPostShader = 0; }
+		if (m_fragmentPostShader) { glDeleteShader(m_fragmentPostShader); m_fragmentPostShader = 0; } // the check used m_fragmentShader
 	}
 private:
-	void Shader::UploadSSBOData(const std::vector<float>& data);
-	void Shader::UploadSSBOData(const float* data, const int size);
+	void UploadSSBOData(const std::vector<float>& data);
+	void UploadSSBOData(const float* data, const int size);
 
 
 	bool CompileVertexShader(std::string& text, GLuint& vert);
@@ -68,16 +59,17 @@ private:
 protected:
 	std::vector<Vertex> m_vertices;
 	std::vector<Index> m_indices;
-	GLuint m_ssbo;
-	GLuint m_vertexBuffer;
+	GLuint m_ssbo = 0;
+	GLuint m_vertexBuffer = 0;
+	size_t m_ssboAllocated = 0; // bytes allocated in m_ssbo
 
-	GLuint m_vertexShader;
-	GLuint m_fragmentShader;
-	GLuint m_shaderProgram;
+	GLuint m_vertexShader = 0;
+	GLuint m_fragmentShader = 0;
+	GLuint m_shaderProgram = 0;
 
-	GLuint m_vertexPostShader;
-	GLuint m_fragmentPostShader;
-	GLuint m_shaderPostProgram;
+	GLuint m_vertexPostShader = 0;
+	GLuint m_fragmentPostShader = 0;
+	GLuint m_shaderPostProgram = 0;
 
 	std::string m_vertexShaderText;
 	std::string m_fragmentShaderText;

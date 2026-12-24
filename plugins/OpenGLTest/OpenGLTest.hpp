@@ -4,7 +4,8 @@
 #pragma once
 #include "GraphicsEngine.h"
 
-#include "SC_PlugIn.hpp"
+#include "headers.h"
+
 
 namespace OpenGLTest {
 
@@ -30,7 +31,7 @@ private:
     GLint mvp_location, vpos_location, vcol_location;
     GLuint frameBuffer;*/
 
-    float GetBilinear(const float& x, const float& y, const float* pixels);
+    float GetBilinear(const float& x, const float& y, const float* pixels, const int& channelOffset);
 
     std::vector<float> m_buf;
 
@@ -39,27 +40,14 @@ private:
     
     int m_nVectors;
     int m_width, m_height;
+    int m_nUniforms;
+    std::vector<float> m_uniforms;
 
 
-    struct InterpolationState {
-        int x = 0;
-        int y = 0;
-        int x1 = 0;
-        int y1 = 0;
-        float xCoord = 0.f;
-        float yCoord = 0.f;
-        float xFrac = 0.f;
-        float yFrac = 0.f;
-        int srcIdx00 = 0;
-        int srcIdx10 = 0;
-        int srcIdx01 = 0;
-        int srcIdx11 = 0;
-        float pixel00 = 0;
-        float pixel10 = 0;
-        float pixel01 = 0;
-        float pixel11 = 0;
-    } m_interpState;
-    // Member variables
+    scGraphics::InterpolationState m_interpState;
+
+    
+    //scGraphics::Buffer m_vertexBuf;
 };
 
 } // namespace OpenGLTest

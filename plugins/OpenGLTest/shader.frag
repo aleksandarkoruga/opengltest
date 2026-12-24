@@ -14,21 +14,27 @@ layout(std430, binding = 2) buffer DataBuffer {
     float data[];
 };
 
+// ADD AS MANY UNIFORMS AS YOU WANT TO PUSH FROM SC -> NAME THEM aux1,aux2,..,auxN for N sized input vector in SC
+layout(location = 7) uniform float     aux1;
+layout(location = 8) uniform float     aux2;
+layout(location = 9) uniform float     aux3;
+//layout(location = 10) uniform float    aux4;
+
 layout(location = 0) out vec4 fragColor;  // Output to the framebuffer
 
 // //////////////////////////////////////////////////////////////////////
 
-
-// Wave equation parameters
-const float damping = 0.999; // Slight damping to prevent infinite energy
-const float delta = 1.0;
-const float space = 1.0;
-const float sideAtten = 1.0;
 const float pi2=6.28318530718;
 
 //ported from https://www.shadertoy.com/view/wdtyDH
 void main()
 {
+    float damping = aux1; // Slight damping to prevent infinite energy 0.99
+    float delta = aux2; //1
+    float space = aux3; //1
+//    float sideAtten = aux4; //1
+
+
     vec2 onePix = 1.0 / resolution;
     vec2 coord = gl_FragCoord.xy * onePix;
 
@@ -46,7 +52,7 @@ void main()
     float p_right = texture(previousFrame, coord + vec2(oPixS.x, 0.0)).x ;
     float p_up = texture(previousFrame, coord + vec2(0.0, oPixS.y)).x ;
     float p_down = texture(previousFrame, coord - vec2(0.0, oPixS.y)).x ;
-  /*
+ /* 
     if(coord.x < 2*onePix.x)
         p_right= sideAtten*p_left ;
         

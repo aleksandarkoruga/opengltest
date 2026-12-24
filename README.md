@@ -19,10 +19,8 @@ TODO:
 
 - CMake >= 3.5
 - SuperCollider source code
-- GLM
-- GLFW
-- GLUT
-- GLEW
+- Linux: libepoxy, X11
+- Windows / macOS: glad, GLFW
 
 ### Building
 
@@ -33,13 +31,11 @@ Clone the project:
     mkdir build
     cd build
 
-Get GLM, GLFW, GLUT, GLEW libraries 
+On Windows and macOS get glad and GLFW, and replace the placeholders in CMakeLists.txt
+(or pass `-DGLAD_DIR=... -DGLFW_DIR=...`):
 
-update CMakeLists include directories:
-    PATH_TO_GLM
-    PATH_TO_GLFW
-    PATH_TO_GLEW
-    PATH_TO_GLUT
+    PATH_TO_GLAD    folder with include/ and src/glad.c
+    PATH_TO_GLFW    folder with include/ and lib-vc2019/
 
 Then, use CMake to configure and build it:
 

@@ -1,78 +1,44 @@
 ﻿
-#pragma once
 #include "GraphicsEngine.h"
 
-namespace scGraphics{ 
-	
-	//TODO: Import vertex and file open from rendertotexture project
-	
-	/*
-	static const char* vertex_shader_text =
-		"#version 110\n"
-		"uniform mat4 MVP;\n"
-		"attribute vec3 vCol;\n"
-		"attribute vec2 vPos;\n"
-		"varying vec3 color;\n"
-		"void main()\n"
-		"{\n"
-		"    gl_Position = MVP * vec4(vPos, 0.0, 1.0);\n"
-		"    color = vCol;\n"
-		"}\n";
+#include <cmath>
+#include <cstdlib>
 
-	static const char* fragment_shader_text =
-		"#version 110\n"
-		"varying vec3 color;\n"
-		"void main()\n"
-		"{\n"
-		"    gl_FragColor = vec4(color, 1.0);\n"
-		"}\n";
-	*/
+namespace scGraphics{
 
+	namespace {
+		constexpr GLuint64 kFenceWaitNs = 1000000000ull; // 1 s: only matters if the GPU hangs
 
+		// true once the GPU has passed the fence (or the wait failed: do not wait forever)
+		bool FenceDone(GLsync fence, GLuint64 timeoutNs)
+		{
+			const GLenum r = glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, timeoutNs);
+			return r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED || r == GL_WAIT_FAILED;
+		}
+	}
 
-
-	GraphicsEngine::GraphicsEngine(std::string shaderFolderPath, int widthBackBuffer, int heightBackBuffer, int audioVectorSize, int nVectors) :
+	GraphicsEngine::GraphicsEngine(std::string shaderFolderPath, int widthBackBuffer, int heightBackBuffer, int audioVectorSize, int nVectors, int nUniforms, double sampleRate, float viewAspect, WindowPlacement place) :
 		m_path(shaderFolderPath),
 		m_width(widthBackBuffer),
 		m_height(heightBackBuffer),
-		m_ratio(m_width / static_cast<float>(m_height)),
+		m_viewAspect(viewAspect > 0.f ? viewAspect : static_cast<float>(widthBackBuffer) / static_cast<float>(std::max(1, heightBackBuffer))),
+		m_place(place),
 		m_audioVectorSize(audioVectorSize),
 		m_nVectors(nVectors),
-		m_cpyIdx(0),
-		m_programState({ PROGRAM_STATE::START }),
-		m_graphicsThread(&GraphicsEngine::RunEngine,this),
-		m_pWindow(nullptr),
-		//m_mvpLocation(0),
-		m_vPosLocation(0),
-		//m_vColLocation(0),
-		m_pShader(nullptr),
-		m_bSSBO({MEMSTATE::EMPTY}),
-		m_VBO(0),
-		m_VAO(0),
-		m_EBO(0),
-		m_frameBufferSwap({ (GLuint)0U, (GLuint)0U }),
-		m_textures({ (GLuint)0U, (GLuint)0U }),
-		m_bCurrentSwap(false),
-		m_pixBuffers{  // Uniform initialization for std::array
-				  std::vector<float>(widthBackBuffer* heightBackBuffer * 4, 0.0f),
-				  std::vector<float>(widthBackBuffer* heightBackBuffer * 4, 0.0f),
-				  std::vector<float>(widthBackBuffer * heightBackBuffer * 4, 0.0f),
-				  std::vector<float>(widthBackBuffer * heightBackBuffer * 4, 0.0f),
-				  std::vector<float>(widthBackBuffer* heightBackBuffer * 4, 0.0f),
-				  std::vector<float>(widthBackBuffer* heightBackBuffer * 4, 0.0f),
-				  std::vector<float>(widthBackBuffer* heightBackBuffer * 4, 0.0f),
-				  std::vector<float>(widthBackBuffer* heightBackBuffer * 4, 0.0f)
-					},
-		m_bPixReady(false)
-
-		
+		m_nUniforms(nUniforms),
+		m_blockDuration(audioVectorSize / (sampleRate > 0.0 ? sampleRate : 48000.0)),
+		m_uniforms(nUniforms, 0.f),      // pre-sized: SetData then copies without allocating
+		m_frameUniforms(nUniforms, 0.f)
 	{
+		m_frameRate.store(static_cast<float>(1.0 / m_blockDuration)); // one frame per block until told otherwise
+		// Start the thread only now that every member is constructed, and keep the big
+		// buffers out of this constructor: it runs on the audio thread.
+		m_graphicsThread = std::thread(&GraphicsEngine::RunEngine, this);
 	}
 
 	GraphicsEngine::~GraphicsEngine()
 	{
 		m_programState.store(PROGRAM_STATE::TERMINATE);
-		//std::this_thread::sleep_for(std::chrono::milliseconds(60));
 
 		if (m_graphicsThread.joinable()) {
 			m_graphicsThread.join(); // Ensure thread finishes cleanup
@@ -81,460 +47,607 @@ namespace scGraphics{
 
 	void GraphicsEngine::RunEngine()
 	{
+		const auto presentPeriod = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / kPresentHz));
+
 		while (m_programState.load() != PROGRAM_STATE::TERMINATE)
 		{
-
-
 			switch (m_programState.load())
 			{
 			case PROGRAM_STATE::START:
 			{
-				if(InitEngine())
+				if (InitEngine())
+				{
+					m_blocksSeen = m_blocks.load();
+					m_lastFrameTime = m_nextPresent = Clock::now();
+					m_nextStats = m_lastFrameTime + std::chrono::seconds(2);
 					m_programState.store(PROGRAM_STATE::RUN);
+				}
 				else
+				{
+					std::cout << "OpenGLTest: graphics engine failed to start, the UGen outputs silence" << std::endl;
 					m_programState.store(PROGRAM_STATE::TERMINATE);
+				}
 			}
 			break;
 			case PROGRAM_STATE::RUN:
-				CalculateOneFrame();
+			{
+				// 1. as many shader steps as the frame clock asks for
+				double frameDuration = 0.0;
+				const int due = FramesDue(frameDuration);
+				for (int i = 0; i < due && m_programState.load() == PROGRAM_STATE::RUN; ++i)
+					RenderFrame(frameDuration);
+
+				// 2. hand finished read-backs to the audio thread, start one for the newest frame
+				RetireReadbacks(false);
+				IssueReadback();
+
+				// 3. the window, at its own pace
+				const auto now = Clock::now();
+				if (now >= m_nextPresent)
+				{
+					if (m_lastRendered >= 0)
+						PresentFrame(m_textures[m_lastRendered]);
+					m_window.PollEvents();
+					m_nextPresent += presentPeriod;
+					if (m_nextPresent < now)
+						m_nextPresent = now + presentPeriod;
+				}
+
+				if (m_printStats && now >= m_nextStats)
+				{
+					std::cout << "OpenGLTest: " << m_framesSinceStats / 2 << " frames/s, "
+						<< m_readbacksSinceStats / 2 << " read-backs/s";
+					if (m_skippedReadbacks)
+						std::cout << ", " << m_skippedReadbacks << " read-backs delayed (transfer busy)";
+					if (m_droppedFrames)
+						std::cout << ", " << m_droppedFrames << " frames dropped (GPU too slow)";
+					std::cout << std::endl;
+					m_framesSinceStats = m_readbacksSinceStats = m_skippedReadbacks = m_droppedFrames = 0;
+					m_nextStats = now + std::chrono::seconds(2);
+				}
+
+				// 4. synced to audio and nothing due: wait for the next block
+				if (due == 0)
+					std::this_thread::sleep_for(std::chrono::microseconds(100));
+			}
 			break;
 			default:
 				break;
 			}
-
-			if (m_programState.load()==PROGRAM_STATE::TERMINATE)
-				break;
-				//std::this_thread::sleep_for(std::chrono::milliseconds(33));
-			//else
-				//break;
 		}
 
 		TerminateEngine();
-		
 	}
-	
-	void GraphicsEngine::CalculateOneFrame()
+
+	int GraphicsEngine::FramesDue(double& frameDuration)
 	{
-		if (m_pWindow && (!glfwWindowShouldClose(m_pWindow)) )
+		const float rate = m_frameRate.load(std::memory_order_relaxed);
+		const uint64_t blocks = m_blocks.load(std::memory_order_acquire);
+		const uint64_t newBlocks = blocks - m_blocksSeen;
+		m_blocksSeen = blocks;
+
+		if (!(rate > 0.f)) // free-running (also for NaN)
 		{
-			//int width= TEXTURE_X, height= TEXTURE_Y;
-			
-
-			checkOpenGLError();
-
-
-			
-			//START RENDER TO SWAP FRAMEBUFFER
-
-			glBindFramebuffer(GL_FRAMEBUFFER, m_frameBufferSwap[(int)m_bCurrentSwap]);
-			if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-				std::cout << "Framebuffer is not complete!" << std::endl;
-				return;
-			}
-
-			checkOpenGLError();
-
-
-			glViewport(0, 0, m_width, m_height);
-
-			checkOpenGLError();
-
-			glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-			glClear(GL_COLOR_BUFFER_BIT);
-
-			checkOpenGLError();
-
-			glUseProgram(m_pShader->GetShaderProgram());
-
-
-			//push previous frame
-			glActiveTexture(GL_TEXTURE4);
-			glBindTexture(GL_TEXTURE_2D,m_textures[(int)(!m_bCurrentSwap)]);
-			glUniform1i(glGetUniformLocation(m_pShader->GetShaderProgram(), "previousFrame"), 4);
-			
-			//push the frame before the previous
-			glActiveTexture(GL_TEXTURE5);
-			glBindTexture(GL_TEXTURE_2D, m_textures[(int)(m_bCurrentSwap)]);
-			glUniform1i(glGetUniformLocation(m_pShader->GetShaderProgram(), "previousFrame2"), 5);
-			
-			
-			//push to shader
-
-			GLint resolutionLocation = glGetUniformLocation(m_pShader->GetShaderProgram(), "resolution");
-			glUniform2f(resolutionLocation, static_cast<float>(m_width), static_cast<float>(m_height)  );
-
-			
-
-			GLint idxLocation = glGetUniformLocation(m_pShader->GetShaderProgram(), "lastWriteIdx");
-			glUniform1i(idxLocation, static_cast<int>(m_cpyIdx * m_audioVectorSize));
-			checkOpenGLError();
-
-			auto expected = MEMSTATE::READY;
-			if(m_bSSBO.compare_exchange_weak(expected, MEMSTATE::READING))
-				m_pShader->CommitData();
-			m_bSSBO.store(MEMSTATE::READY);
-
-			checkOpenGLError();
-			//glUniformMatrix4fv(m_mvpLocation, 1, GL_FALSE, (const GLfloat*)mvp);
-			//checkOpenGLError();
-
-			glBindVertexArray(m_VAO);
-
-			//glBindVertexArray(m_vaoIdpos); 
-			glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, 0);
-
-			glReadBuffer(GL_COLOR_ATTACHMENT0); // Ensure we read from color attachment 0
-
-			int currentWriteIdx = m_writeIdx.load(std::memory_order_relaxed);
-			glReadPixels(
-				0, 0,                     // Start position (lower-left corner)
-				m_width, m_height,     // Dimensions
-				GL_RGBA,                  // Format
-				GL_FLOAT,                 // Type
-				m_pixBuffers[currentWriteIdx].data()         // Destination buffer
-			);
-			int expectedReadIdx = m_readIdx.load(std::memory_order_relaxed);
-			if (expectedReadIdx != currentWriteIdx) 
-			{ 
-				m_readIdx.compare_exchange_strong(expectedReadIdx, currentWriteIdx); 
-			}      
-			// Cycle write index (0→1→2→0...)    
-
-			int lastRead = m_lastReadIdx.load(std::memory_order_relaxed);
-			int currentRead = m_currentReadIdx.load(std::memory_order_relaxed);
-			
-			int nextWriteIdx = currentWriteIdx;
-			while ((nextWriteIdx == currentRead) || (nextWriteIdx == lastRead) || (nextWriteIdx == currentWriteIdx))
-				nextWriteIdx = (nextWriteIdx + 1) & 7;
-
-			m_writeIdx.store(nextWriteIdx, std::memory_order_relaxed);
-			// Signal first valid frame (one-time)     
-			if (!m_bPixReady.load()) 
-				m_bPixReady.store(true);
-			checkOpenGLError();
-
-			glBindVertexArray(0);
-
-			// END RENDER TO SWAP FRAMEBUFFER
-
-
-			
-
-			//START RENDER TO WINDOW
-			glBindFramebuffer(GL_FRAMEBUFFER, 0);  // Bind the default framebuffer (window)
-			glClear(GL_COLOR_BUFFER_BIT);          // Clear the window's framebuffer
-
-
-			int width, height;
-			glfwGetFramebufferSize(m_pWindow, &width, &height);
-
-			glViewport(0, 0, width, height);
-
-
-			float winAspect = (float)width / (float)height;
-
-			mat4x4 mvp;
-			GetOrthoMVP(&mvp, width, height);
-
-			// Use the post-processing shader program
-			glUseProgram(m_pShader->GetPostProcessShaderProgram());
-
-			// Pass the updated MVP matrix to the shader
-			GLint mvpLocation = glGetUniformLocation(m_pShader->GetPostProcessShaderProgram(), "MVP");
-			glUniformMatrix4fv(mvpLocation, 1, GL_FALSE, (const GLfloat*)mvp);
-
-
-
-
-			// Bind the texture from the swap framebuffer
-			glActiveTexture(GL_TEXTURE4);
-			glBindTexture(GL_TEXTURE_2D, m_textures[(int)m_bCurrentSwap]);
-			
-			// Set resolution for the window
-			glUniform2f(resolutionLocation, static_cast<float>(width), static_cast<float>(height));
-
-			// Render the quad with the texture to the window (default framebuffer)
-			glBindVertexArray(m_VAO);
-			glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, 0);
-
-			checkOpenGLError();
-
-			glBindVertexArray(0);
-			//END RENDER TO WINDOW
-			glfwSwapBuffers(m_pWindow);
-			glfwPollEvents();
-
-			checkOpenGLError();
-
-			m_bCurrentSwap = !m_bCurrentSwap;
-
-			//m_bSSBO.store(MEMSTATE::FINISHED);
+			const auto now = Clock::now();
+			frameDuration = std::chrono::duration<double>(now - m_lastFrameTime).count();
+			m_lastFrameTime = now;
+			m_frameCredit = 0.0;
+			return 1;
 		}
-		
+
+		// frames owed for the audio that arrived; if the GPU falls further behind than the
+		// SSBO holds audio, drop the excess (that input is gone anyway) instead of lagging more
+		frameDuration = 1.0 / rate;
+		m_frameCredit += static_cast<double>(newBlocks) * m_blockDuration * rate;
+		const double maxLag = std::max(2.0, rate * m_blockDuration * m_nVectors);
+		if (m_frameCredit > maxLag)
+		{
+			m_droppedFrames += static_cast<long>(m_frameCredit - maxLag);
+			m_frameCredit = maxLag;
+			if (!m_warnedBehind)
+			{
+				std::cout << "OpenGLTest: the GPU cannot render " << rate << " frames per second of audio with this shader and size; "
+					"dropping frames, so the shader's time runs slower than the sound's" << std::endl;
+				m_warnedBehind = true;
+			}
+		}
+		const int due = static_cast<int>(m_frameCredit);
+		m_frameCredit -= due;
+		return due;
 	}
 
-	//cpyIxd is the nth vector last writen in the audio engine 
-	void GraphicsEngine::SetData(const float* buf,const int& cpyIdx)
+	void GraphicsEngine::SetAuxUniforms(const std::vector<GLint>& locations)
 	{
-		if (!m_pShader && m_programState.load() != PROGRAM_STATE::RUN)
+		const size_t n = std::min(locations.size(), m_frameUniforms.size());
+		for (size_t i = 0; i < n; ++i)
+			if (locations[i] >= 0)
+				glUniform1f(locations[i], m_frameUniforms[i]);
+	}
+
+	void GraphicsEngine::RenderFrame(double deltaTime)
+	{
+		const int target = m_frameIdx;
+		const int previous = (target + kFeedbackTextures - 1) % kFeedbackTextures;
+		const int previous2 = (target + kFeedbackTextures - 2) % kFeedbackTextures;
+
+		// keep at most kFeedbackTextures frames queued on the GPU: without a swap nothing
+		// else stops the loop from queueing work far ahead of it
+		if (m_renderFences[target])
+		{
+			FenceDone(m_renderFences[target], kFenceWaitNs);
+			glDeleteSync(m_renderFences[target]);
+			m_renderFences[target] = nullptr;
+		}
+
+		m_simTime += deltaTime;
+
+		glBindFramebuffer(GL_FRAMEBUFFER, m_frameBuffers[target]);
+		glViewport(0, 0, m_width, m_height);
+		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+
+		glUseProgram(m_pShader->GetShaderProgram());
+
+		// previous frame and the one before (sampler units 4 and 5 are set once, in InitEngine)
+		glActiveTexture(GL_TEXTURE4);
+		glBindTexture(GL_TEXTURE_2D, m_textures[previous]);
+		glActiveTexture(GL_TEXTURE5);
+		glBindTexture(GL_TEXTURE_2D, m_textures[previous2]);
+
+		if (m_loc.time >= 0)
+			glUniform1f(m_loc.time, static_cast<float>(m_simTime));
+		if (m_loc.deltaTime >= 0)
+			glUniform1f(m_loc.deltaTime, static_cast<float>(deltaTime));
+
+		// SSBO data and uniforms: only while holding the flag, and only release it if we took it
+		auto expected = MEMSTATE::READY;
+		if (m_bSSBO.compare_exchange_strong(expected, MEMSTATE::READING))
+		{
+			m_pShader->CommitData();
+			m_frameUniforms = m_uniforms; // same size, no allocation
+			m_committedIdx = m_cpyIdx.load(std::memory_order_relaxed); // the index that goes with this data
+			m_bSSBO.store(MEMSTATE::READY);
+		}
+		if (m_loc.lastWriteIdx >= 0)
+			glUniform1i(m_loc.lastWriteIdx, m_committedIdx * m_audioVectorSize);
+		SetAuxUniforms(m_auxLocations);
+
+		glBindVertexArray(m_VAO);
+		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, 0);
+		glBindVertexArray(0);
+
+		m_renderFences[target] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+		m_lastRendered = target;
+		m_frameIdx = (target + 1) % kFeedbackTextures;
+		m_newFrame = true;
+		++m_framesSinceStats;
+	}
+
+	void GraphicsEngine::IssueReadback()
+	{
+		// only the newest frame, and at most once per audio block: the audio thread takes
+		// one frame per block, more read-backs would only cost bandwidth
+		const uint64_t blocks = m_blocks.load(std::memory_order_relaxed);
+		if (!m_newFrame || m_lastRendered < 0 || blocks == m_blocksAtReadback)
 			return;
+
+		// both of our slots still transferring: skip, never wait (the frame clock must not
+		// depend on the transfer); the audio thread keeps reading the frame it has
+		if (m_freeSlots.empty())
+		{
+			if (blocks != m_blocksAtSkip) // count audio blocks that missed a frame, not loop turns
+				++m_skippedReadbacks;
+			m_blocksAtSkip = blocks;
+			return;
+		}
+
+		const int s = m_freeSlots.back();
+		m_freeSlots.pop_back();
+
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, m_frameBuffers[m_lastRendered]);
+		glReadBuffer(GL_COLOR_ATTACHMENT0);
+		glBindBuffer(GL_PIXEL_PACK_BUFFER, m_slots[s].pbo);
+		glReadPixels(0, 0, m_width, m_height, GL_RGBA, GL_FLOAT, nullptr); // returns at once
+		glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+		m_slots[s].fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+		glFlush(); // start the work now, the loop may sleep next
+
+		m_inFlight.push_back(s);
+		m_newFrame = false;
+		m_blocksAtReadback = blocks;
+		++m_readbacksSinceStats;
+	}
+
+	void GraphicsEngine::RetireReadbacks(bool waitForOldest)
+	{
+		int newest = -1;
+		while (!m_inFlight.empty())
+		{
+			const int s = m_inFlight.front();
+			if (!FenceDone(m_slots[s].fence, waitForOldest ? kFenceWaitNs : 0))
+				break;
+			waitForOldest = false;
+			glDeleteSync(m_slots[s].fence);
+			m_slots[s].fence = nullptr;
+			m_inFlight.erase(m_inFlight.begin());
+			if (newest >= 0)
+				m_freeSlots.push_back(newest); // superseded before anyone could see it
+			newest = s;
+		}
+		if (newest < 0)
+			return;
+
+		ReadbackSlot& slot = m_slots[newest];
+		if (!m_persistent)
+		{
+			const GLsizeiptr bytes = static_cast<GLsizeiptr>(slot.copy.size() * sizeof(float));
+			glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pbo);
+			if (const void* p = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, bytes, GL_MAP_READ_BIT))
+			{
+				std::memcpy(slot.copy.data(), p, static_cast<size_t>(bytes));
+				glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+			}
+			glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+		}
+
+		// publish; whatever was in the middle comes back to us
+		const int old = m_middle.exchange(newest | kFreshBit, std::memory_order_acq_rel);
+		m_freeSlots.push_back(old & ~kFreshBit);
+	}
+
+	void GraphicsEngine::PresentFrame(GLuint texture)
+	{
+		int width = 0, height = 0;
+		m_window.GetFramebufferSize(width, height);
+		if (!m_window.IsVisible() || width <= 0 || height <= 0)
+			return; // closed or minimised: keep rendering offscreen for the audio thread
+
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);  // Bind the default framebuffer (window)
+		glViewport(0, 0, width, height);
+		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+
+		glUseProgram(m_pShader->GetPostProcessShaderProgram());
+
+		// the quad keeps the texture's aspect ratio, with bars where the window differs
+		float mvp[16];
+		GetOrthoMVP(mvp, width, height, m_viewAspect);
+		if (m_locPost.mvp >= 0)
+			glUniformMatrix4fv(m_locPost.mvp, 1, GL_FALSE, mvp);
+		if (m_locPost.resolution >= 0)
+			glUniform2f(m_locPost.resolution, static_cast<float>(width), static_cast<float>(height));
+		if (m_locPost.time >= 0)
+			glUniform1f(m_locPost.time, static_cast<float>(m_simTime));
+		SetAuxUniforms(m_auxLocationsPost);
+
+		// the newest frame, on the unit the `frame` sampler was set to in InitEngine
+		glActiveTexture(GL_TEXTURE4);
+		glBindTexture(GL_TEXTURE_2D, texture);
+
+		glBindVertexArray(m_VAO);
+		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, 0);
+		glBindVertexArray(0);
+
+		checkOpenGLError("present");
+
+		m_window.SwapBuffers(); // swap interval 0: does not wait for the display
+	}
+
+	//cpyIdx is the nth vector last written in the audio engine
+	void GraphicsEngine::SetData(const float* buf, const int& cpyIdx, const std::vector<float>& uniforms)
+	{
+		// RUN is stored after InitEngine created the shader and its data vector
+		if (m_programState.load() != PROGRAM_STATE::RUN)
+		{
+			m_blocks.fetch_add(1, std::memory_order_release);
+			return;
+		}
 
 		auto expected = MEMSTATE::READY;
 		auto alternative = MEMSTATE::EMPTY;
-		if ((m_bSSBO.compare_exchange_weak(expected, MEMSTATE::WRITING, std::memory_order_acquire)) 
-			|| (m_bSSBO.compare_exchange_weak(alternative, MEMSTATE::WRITING, std::memory_order_acquire)))
+		if ((m_bSSBO.compare_exchange_strong(expected, MEMSTATE::WRITING, std::memory_order_acquire))
+			|| (m_bSSBO.compare_exchange_strong(alternative, MEMSTATE::WRITING, std::memory_order_acquire)))
 		{
-
 			float* pData = m_pShader->GetDataVector().data();
+			int cpy = m_cpyIdx.load(std::memory_order_relaxed);
 
-			if (pData) 
+			if (pData)
 			{
 				//we need to reach cpyIdx
-
-				if (m_cpyIdx != cpyIdx)
+				if (cpy != cpyIdx)
 				{
-					//wrap around end of buffer 
-					if (m_cpyIdx > cpyIdx)
+					//wrap around end of buffer
+					if (cpy > cpyIdx)
 					{
-						auto nCpy = (m_nVectors - m_cpyIdx);
-						memcpy(pData + m_cpyIdx * m_audioVectorSize, buf + m_cpyIdx * m_audioVectorSize, m_audioVectorSize * nCpy * sizeof(float));
-						m_cpyIdx = 0;
+						auto nCpy = (m_nVectors - cpy);
+						memcpy(pData + cpy * m_audioVectorSize, buf + cpy * m_audioVectorSize, m_audioVectorSize * nCpy * sizeof(float));
+						cpy = 0;
 					}
-					//both are not 0
-					if (m_cpyIdx != cpyIdx) //redundant check if cpyIdx is 0 or cpyIdx<m_cpyidx but less repeated code
+					if (cpy != cpyIdx)
 					{
-						//copy until cpy 
-						auto nCpy = (cpyIdx - m_cpyIdx);
-						memcpy(pData + m_cpyIdx * m_audioVectorSize, buf + m_cpyIdx * m_audioVectorSize, m_audioVectorSize * nCpy * sizeof(float));
-						m_cpyIdx += nCpy;
-						m_cpyIdx &= (m_nVectors - 1);
+						//copy until cpy
+						auto nCpy = (cpyIdx - cpy);
+						memcpy(pData + cpy * m_audioVectorSize, buf + cpy * m_audioVectorSize, m_audioVectorSize * nCpy * sizeof(float));
+						cpy += nCpy;
+						cpy &= (m_nVectors - 1);
 					}
 				}
 				//in case of same index copy whole buffer
 				else
 				{
 					memcpy(pData, buf, m_audioVectorSize * m_nVectors * sizeof(float));
-					m_cpyIdx = 0;
-
+					cpy = 0;
 				}
+				m_cpyIdx.store(cpy, std::memory_order_relaxed);
 
-				m_bSSBO.store(MEMSTATE::READY);
+				//COPY UNIFORMS (same size: no allocation on the audio thread)
+				const size_t n = std::min(uniforms.size(), m_uniforms.size());
+				std::copy(uniforms.begin(), uniforms.begin() + n, m_uniforms.begin());
 			}
+			m_bSSBO.store(MEMSTATE::READY);
 		}
+
+		// after the data: a render thread that sees the new count finds the block in place
+		m_blocks.fetch_add(1, std::memory_order_release);
 	}
-	bool GraphicsEngine::InitEngine()
+
+	bool GraphicsEngine::CreateReadbackSlots(bool persistent)
 	{
-		glfwSetErrorCallback(error_callback);
+		const size_t floats = static_cast<size_t>(m_width) * m_height * 4;
+		const GLsizeiptr bytes = static_cast<GLsizeiptr>(floats * sizeof(float));
+		while (glGetError() != GL_NO_ERROR) {} // start clean, errors below decide
 
-		if (glfwInitialized.load(std::memory_order_acquire)) {
-			goto create_window;
-		}
-
-		// Try to start initialization
-		bool expected = false;
-		if (glfwInitializing.compare_exchange_strong(expected, true,
-			std::memory_order_acq_rel)) {
-			// This thread handles initialization
-			bool success = glfwInit();
-			glfwInitialized.store(success, std::memory_order_release);
-			glfwInitializing.store(false, std::memory_order_release);
-		}
-		else {
-			// Another thread is initializing. Wait until done.
-			while (glfwInitializing.load(std::memory_order_acquire)) {
-				std::this_thread::yield(); // Reduce CPU usage
+		bool ok = true;
+		for (auto& slot : m_slots)
+		{
+			glGenBuffers(1, &slot.pbo);
+			glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pbo);
+#ifdef GL_MAP_PERSISTENT_BIT
+			if (persistent)
+			{
+				const GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+				glBufferStorage(GL_PIXEL_PACK_BUFFER, bytes, nullptr, flags | GL_CLIENT_STORAGE_BIT);
+				slot.mapped = static_cast<float*>(glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, bytes, flags));
+				slot.data = slot.mapped;
+				ok = ok && slot.mapped;
+				continue;
 			}
+#endif
+			glBufferData(GL_PIXEL_PACK_BUFFER, bytes, nullptr, GL_STREAM_READ);
+			slot.copy.assign(floats, 0.0f);
+			slot.data = slot.copy.data();
 		}
+		glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
 
-		if (!glfwInitialized.load(std::memory_order_acquire)) {
-			// Initialization failed globally; abort
+		if (!ok || glGetError() != GL_NO_ERROR)
+		{
+			DeleteReadbackSlots();
 			return false;
 		}
+		m_persistent = persistent;
 
-	create_window:
+		// ownership: slot 0 is the middle (not fresh), 1 and 2 belong to the audio thread
+		// (m_readCur, m_readPrev), the rest to the render thread
+		m_middle.store(0);
+		m_freeSlots.clear();
+		m_inFlight.clear();
+		m_freeSlots.reserve(kReadbackSlots);
+		m_inFlight.reserve(kReadbackSlots);
+		for (int i = 3; i < kReadbackSlots; ++i)
+			m_freeSlots.push_back(i);
+		return true;
+	}
 
-		//if (glfwInit())
+	void GraphicsEngine::DeleteReadbackSlots()
+	{
+		for (auto& slot : m_slots)
 		{
-			glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
-			glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
-			glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-
-
-			//glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
-			//glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
-
-			m_pWindow = glfwCreateWindow(640, 480, "Supercollider Renderer", NULL, NULL);
-			if (!m_pWindow)
+			if (slot.fence)
+				glDeleteSync(slot.fence);
+			if (slot.pbo)
 			{
-				return false;
-			}
-			else
-			{
-				glfwMakeContextCurrent(m_pWindow);
-				gladLoadGL();
-				glfwSwapInterval(1);
-
-				checkOpenGLError();
-
-				const char* renderer = (const char*)glGetString(GL_RENDERER);
-				const char* vendor = (const char*)glGetString(GL_VENDOR);
-				const char* version = (const char*)glGetString(GL_VERSION);
-
-				std::cout << "GPU Vendor: " << vendor << std::endl;
-				std::cout << "GPU Renderer: " << renderer << std::endl;
-				std::cout << "OpenGL Version: " << version << std::endl;
-
-				m_pShader = std::make_unique<Shader>(m_path, m_nVectors*m_audioVectorSize);
-
-				checkOpenGLError();
-
-				if (!m_pShader->Compile()) 			
-					return false;
-
-
-				checkOpenGLError();
-
-				//m_mvpLocation = m_pShader->GetUniformLocation("MVP");
-				
-				m_vPosLocation = m_pShader->GetAttribLocation("vPos");
-				checkOpenGLError();
-
-				//m_vColLocation = m_pShader->GetAttribLocation("vCol");
-				//checkOpenGLError();
-				
-
-				//////////
-				//output framebuffer 
-
-				//textures for feedback 
-
-				glGenFramebuffers(2, m_frameBufferSwap.data());
-				glGenTextures(2, m_textures.data());
-
-
-				glBindFramebuffer(GL_FRAMEBUFFER, m_frameBufferSwap[0]);
-				glBindTexture(GL_TEXTURE_2D, m_textures[0]);
-
-				glTexImage2D(
-					GL_TEXTURE_2D,
-					0,
-					GL_RGBA32F,          // Internal format: 32-bit float per channel
-					m_width,
-					m_height,
-					0,
-					GL_RGBA,             // Format: RGBA components
-					GL_FLOAT,            // Type: Floating-point data
-					nullptr              // No initial data
-				);
-
-				//glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, TEXTURE_X, TEXTURE_Y, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-				glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_textures[0], 0);
-
-				
-				
-				glBindFramebuffer(GL_FRAMEBUFFER, m_frameBufferSwap[1]);
-				glBindTexture(GL_TEXTURE_2D, m_textures[1]);
-				glTexImage2D(
-					GL_TEXTURE_2D,
-					0,
-					GL_RGBA32F,          // Internal format: 32-bit float per channel
-					m_width,
-					m_height,
-					0,
-					GL_RGBA,             // Format: RGBA components
-					GL_FLOAT,            // Type: Floating-point data
-					nullptr              // No initial data
-				);
-
-				//glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, TEXTURE_X, TEXTURE_Y, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);				
-				glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_textures[1], 0);
-				
-				if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-					std::cout << "Framebuffer is not complete!" << std::endl;
-					return false;
+				if (slot.mapped)
+				{
+					glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pbo);
+					glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+					glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
 				}
-
-				//
-				
-				glGenVertexArrays(1, &m_VAO);
-				glGenBuffers(1, &m_VBO);
-				glGenBuffers(1, &m_EBO);
-
-				glGenBuffers(1, m_pShader->GetSSBO());
-				glBindBuffer(GL_SHADER_STORAGE_BUFFER, *m_pShader->GetSSBO());
-				glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, *m_pShader->GetSSBO()); // Binding point 0 matches shader
-				// bind the Vertex Array Object first, then bind and set vertex buffer(s), and then configure vertex attributes(s).
-				glBindVertexArray(m_VAO);
-
-				glBindBuffer(GL_ARRAY_BUFFER, m_VBO);
-				glBufferData(GL_ARRAY_BUFFER, sizeof(m_pShader->GetVertexArray()[0]) * m_pShader->GetVertexArray().size(), m_pShader->GetVertexArray().data(), GL_STATIC_DRAW);
-
-
-				glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_EBO);
-				glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(m_pShader->GetIndexArray()[0]) * m_pShader->GetIndexArray().size(), m_pShader->GetIndexArray().data(), GL_STATIC_DRAW);
-
-				glVertexAttribPointer(m_vPosLocation, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
-				glEnableVertexAttribArray(0);
-
-				// note that this is allowed, the call to glVertexAttribPointer registered VBO as the vertex attribute's bound vertex buffer object so afterwards we can safely unbind
-				glBindBuffer(GL_ARRAY_BUFFER, 0);
-
-				// remember: do NOT unbind the EBO while a VAO is active as the bound element buffer object IS stored in the VAO; keep the EBO bound.
-				//glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-
-				// You can unbind the VAO afterwards so other VAO calls won't accidentally modify this VAO, but this rarely happens. Modifying other
-				// VAOs requires a call to glBindVertexArray anyways so we generally don't unbind VAOs (nor VBOs) when it's not directly necessary.
-				glBindVertexArray(0);
-				
-				
-				/////
-
-				
-
-				checkOpenGLError();
-				return true;
+				glDeleteBuffers(1, &slot.pbo);
 			}
+			slot = ReadbackSlot();
+		}
+	}
+
+	bool GraphicsEngine::InitEngine()
+	{
+		m_printStats = std::getenv("SCGRAPHICS_STATS") != nullptr;
+
+		// window with the view's aspect ratio (the texture's unless the UGen says otherwise),
+		// 640 pixels on the long side
+		const int longSide = 640;
+		int winW = longSide, winH = longSide;
+		if (m_viewAspect >= 1.f)
+			winH = std::max(64, static_cast<int>(std::lround(longSide / m_viewAspect)));
+		else
+			winW = std::max(64, static_cast<int>(std::lround(longSide * m_viewAspect)));
+
+		if (!m_window.Create(winW, winH, "SuperCollider Renderer", m_place))
+			return false;
+
+		checkOpenGLError();
+
+		std::cout << "GPU Vendor: " << (const char*)glGetString(GL_VENDOR) << std::endl;
+		std::cout << "GPU Renderer: " << (const char*)glGetString(GL_RENDERER) << std::endl;
+		std::cout << "OpenGL Version: " << (const char*)glGetString(GL_VERSION) << std::endl;
+
+		m_pShader = std::make_unique<Shader>(m_path, m_nVectors * m_audioVectorSize);
+
+		if (!m_pShader->Compile())
+			return false;
+
+		const GLuint program = m_pShader->GetShaderProgram();
+		const GLuint post = m_pShader->GetPostProcessShaderProgram();
+
+		// uniform locations, looked up once instead of every frame
+		m_loc.previousFrame = glGetUniformLocation(program, "previousFrame");
+		m_loc.previousFrame2 = glGetUniformLocation(program, "previousFrame2");
+		m_loc.resolution = glGetUniformLocation(program, "resolution");
+		m_loc.lastWriteIdx = glGetUniformLocation(program, "lastWriteIdx");
+		m_loc.time = glGetUniformLocation(program, "time");
+		m_loc.deltaTime = glGetUniformLocation(program, "deltaTime");
+		m_locPost.mvp = glGetUniformLocation(post, "MVP");
+		m_locPost.resolution = glGetUniformLocation(post, "resolution");
+		m_locPost.texResolution = glGetUniformLocation(post, "texResolution");
+		m_locPost.viewAspect = glGetUniformLocation(post, "viewAspect");
+		m_locPost.frame = glGetUniformLocation(post, "frame");
+		m_locPost.time = glGetUniformLocation(post, "time");
+
+		m_auxLocations.resize(m_nUniforms);
+		m_auxLocationsPost.resize(m_nUniforms);
+		for (int i = 0; i < m_nUniforms; ++i)
+		{
+			const std::string name = "aux" + std::to_string(i + 1);
+			m_auxLocations[i] = glGetUniformLocation(program, name.c_str());
+			m_auxLocationsPost[i] = glGetUniformLocation(post, name.c_str());
 		}
 
-		return false;
+		// values that never change: sampler units and sizes
+		glUseProgram(program);
+		if (m_loc.previousFrame >= 0)
+			glUniform1i(m_loc.previousFrame, 4);
+		if (m_loc.previousFrame2 >= 0)
+			glUniform1i(m_loc.previousFrame2, 5);
+		if (m_loc.resolution >= 0)
+			glUniform2f(m_loc.resolution, static_cast<float>(m_width), static_cast<float>(m_height));
+		glUseProgram(post);
+		if (m_locPost.frame >= 0)
+			glUniform1i(m_locPost.frame, 4);
+		if (m_locPost.texResolution >= 0)
+			glUniform2f(m_locPost.texResolution, static_cast<float>(m_width), static_cast<float>(m_height));
+		if (m_locPost.viewAspect >= 0)
+			glUniform1f(m_locPost.viewAspect, m_viewAspect);
+		glUseProgram(0);
+
+		//////////
+		// feedback framebuffers: float textures the shader reads back as previousFrame/previousFrame2
+
+		glGenFramebuffers(kFeedbackTextures, m_frameBuffers.data());
+		glGenTextures(kFeedbackTextures, m_textures.data());
+
+		for (int i = 0; i < kFeedbackTextures; ++i)
+		{
+			glBindFramebuffer(GL_FRAMEBUFFER, m_frameBuffers[i]);
+			glBindTexture(GL_TEXTURE_2D, m_textures[i]);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, m_width, m_height, 0, GL_RGBA, GL_FLOAT, nullptr);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_textures[i], 0);
+
+			if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+				std::cout << "Framebuffer is not complete!" << std::endl;
+				return false;
+			}
+			glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+			glClear(GL_COLOR_BUFFER_BIT); // start the feedback from zero, not from undefined memory
+		}
+		glBindTexture(GL_TEXTURE_2D, 0);
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+		//
+		glGenVertexArrays(1, &m_VAO);
+		glGenBuffers(1, &m_VBO);
+		glGenBuffers(1, &m_EBO);
+
+		glGenBuffers(1, m_pShader->GetSSBO());
+		glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, *m_pShader->GetSSBO()); // binding = 2 in shader.frag
+
+		glBindVertexArray(m_VAO);
+
+		glBindBuffer(GL_ARRAY_BUFFER, m_VBO);
+		glBufferData(GL_ARRAY_BUFFER, sizeof(m_pShader->GetVertexArray()[0]) * m_pShader->GetVertexArray().size(), m_pShader->GetVertexArray().data(), GL_STATIC_DRAW);
+
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_EBO);
+		glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(m_pShader->GetIndexArray()[0]) * m_pShader->GetIndexArray().size(), m_pShader->GetIndexArray().data(), GL_STATIC_DRAW);
+
+		// vPos is at location 0 in both vertex shaders
+		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
+		glEnableVertexAttribArray(0);
+
+		glBindBuffer(GL_ARRAY_BUFFER, 0);
+		// keep the EBO bound: it is part of the VAO state
+		glBindVertexArray(0);
+
+		// Drivers finish compiling shaders at their first draw, which can take tens of ms:
+		// draw once now, before the frame clock starts, then start the feedback from zero
+		RenderFrame(0.0);
+		PresentFrame(m_textures[0]);
+		glFinish();
+		for (auto& fence : m_renderFences)
+			if (fence)
+			{
+				glDeleteSync(fence);
+				fence = nullptr;
+			}
+		for (int i = 0; i < kFeedbackTextures; ++i)
+		{
+			glBindFramebuffer(GL_FRAMEBUFFER, m_frameBuffers[i]);
+			glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+			glClear(GL_COLOR_BUFFER_BIT);
+		}
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		m_frameIdx = 0;
+		m_lastRendered = -1;
+		m_newFrame = false;
+		m_simTime = 0.0;
+		m_framesSinceStats = 0;
+
+		checkOpenGLError("init");
+
+		// read-back buffers, made here rather than on the audio thread
+		// SCGRAPHICS_READBACK_COPY=1 forces the copying path (if a driver's mapping misbehaves)
+		const bool persistentOK = HasBufferStorage() && std::getenv("SCGRAPHICS_READBACK_COPY") == nullptr;
+		if (!(persistentOK && CreateReadbackSlots(true)) && !CreateReadbackSlots(false))
+		{
+			std::cout << "OpenGLTest: could not create the read-back buffers" << std::endl;
+			return false;
+		}
+		if (m_printStats)
+			std::cout << "OpenGLTest: read-back " << (m_persistent ? "into persistently mapped buffers" : "with a copy per frame") << std::endl;
+
+		return true;
 	}
 
 	void GraphicsEngine::TerminateEngine()
 	{
-		//TERMINATE CALLED DELETE RESOURCES ON GRAPHICS THREAD
-		/*
-		for (auto frameBuffer : m_frameBufferSwap)
-			if (glIsFramebuffer(frameBuffer)) {
-				std::cout << "valid framebuffer: " << frameBuffer << std::endl;
+		//TERMINATE CALLED: DELETE RESOURCES ON GRAPHICS THREAD, only if a context was ever made current
+		if (m_window.HasContext())
+		{
+			for (auto& fence : m_renderFences)
+				if (fence)
+				{
+					glDeleteSync(fence);
+					fence = nullptr;
+				}
+			DeleteReadbackSlots();
+			if (m_frameBuffers[0])
+				glDeleteFramebuffers(kFeedbackTextures, m_frameBuffers.data());
+			if (m_textures[0])
+				glDeleteTextures(kFeedbackTextures, m_textures.data());
+			if (m_pShader)
+			{
+				if (*m_pShader->GetSSBO())
+					glDeleteBuffers(1, m_pShader->GetSSBO());
+				m_pShader->ReleaseResources();
 			}
-		*/
-		if (glIsFramebuffer(m_frameBufferSwap[0]))
-			glDeleteFramebuffers(2, &m_frameBufferSwap[0]);
-
-		/*
-		for (auto tex : m_textures)
-			if (glIsTexture(tex)) {
-				std::cout << "valid texture: " << tex << std::endl;
-			}
-		*/
-		if (glIsTexture(m_textures[0]))
-			glDeleteTextures(2, &m_textures[0]);
-
-		m_pShader->ReleaseResources();
-		if (m_VBO && glIsBuffer(m_VBO))
-			glDeleteBuffers(1, &m_VBO);
-		if (m_VAO && glIsVertexArray(m_VAO))
-			glDeleteBuffers(1, &m_VAO);
-		if (m_EBO && glIsBuffer(m_EBO))
-			glDeleteBuffers(1, &m_EBO);
-	
-		if (m_pWindow)
-			glfwDestroyWindow(m_pWindow);
-		//glfwTerminate();
+			if (m_VBO)
+				glDeleteBuffers(1, &m_VBO);
+			if (m_VAO)
+				glDeleteVertexArrays(1, &m_VAO); // was glDeleteBuffers
+			if (m_EBO)
+				glDeleteBuffers(1, &m_EBO);
+		}
+		m_pShader.reset();
+		m_window.Destroy();
 	}
 
 }

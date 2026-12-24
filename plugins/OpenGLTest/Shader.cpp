@@ -9,19 +9,14 @@ namespace scGraphics {
 
 	Shader::Shader(std::string shaderFolderPath, int ssboSize) :m_data(ssboSize, 0)
 	{
-		//std::filesystem::path cwd = std::filesystem::current_path();
-		//std::cout << cwd;
-		const std::string vertFName = shaderFolderPath + "shader.vert";
-		const std::string fragFName = shaderFolderPath + "shader.frag";
+		// std::filesystem joins with or without a trailing separator
+		const std::filesystem::path folder(shaderFolderPath);
 
-		const std::string vertPostFName = shaderFolderPath + "post.vert";
-		const std::string fragPostFName = shaderFolderPath + "post.frag";
+		m_vertexShaderText = readShaderFile((folder / "shader.vert").string());
+		m_fragmentShaderText = readShaderFile((folder / "shader.frag").string());
 
-		m_vertexShaderText = readShaderFile(vertFName);
-		m_fragmentShaderText = readShaderFile(fragFName);
-
-		m_vertexShaderPostText = readShaderFile(vertPostFName);
-		m_fragmentShaderPostText = readShaderFile(fragPostFName);
+		m_vertexShaderPostText = readShaderFile((folder / "post.vert").string());
+		m_fragmentShaderPostText = readShaderFile((folder / "post.frag").string());
 		/*m_vertices =
 		{
 			// First triangle
@@ -48,14 +43,10 @@ namespace scGraphics {
 		};
 
 
-		m_vertexBuffer = 0;
-
-
 		m_vertexShader = glCreateShader(GL_VERTEX_SHADER);
 		m_fragmentShader = glCreateShader(GL_FRAGMENT_SHADER);
 		m_vertexPostShader = glCreateShader(GL_VERTEX_SHADER);
 		m_fragmentPostShader = glCreateShader(GL_FRAGMENT_SHADER);
-		m_shaderProgram = 0;
 
 
 
@@ -94,9 +85,9 @@ namespace scGraphics {
 			valid &= CompileProgram(m_shaderPostProgram, m_vertexPostShader, m_fragmentPostShader);
 			checkOpenGLError();
 		}
-		else 
+		else
 		{
-			std::cout << "failed to open shader file.";
+			std::cout << "OpenGLTest: shader folder must contain shader.vert, shader.frag, post.vert and post.frag" << std::endl;
 		}
 
 		if (!valid)
@@ -191,36 +182,23 @@ namespace scGraphics {
 	}
 
 	void Shader::UploadSSBOData(const std::vector<float>& data) {
-		checkOpenGLError();
-
-		glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_ssbo);
-		checkOpenGLError();
-
-		glBufferData(GL_SHADER_STORAGE_BUFFER, data.size() * sizeof(float), data.data(), GL_DYNAMIC_DRAW);
-
-		checkOpenGLError();
-
-
-		glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-
-		checkOpenGLError();
-
-		GLint ssboSizeLocation = glGetUniformLocation(m_shaderProgram, "ssboSize");
-		checkOpenGLError();
-
-		glUniform1i(ssboSizeLocation, data.size());
-
-		checkOpenGLError();
+		UploadSSBOData(data.data(), static_cast<int>(data.size()));
 	}
 
 	void Shader::UploadSSBOData(const float* data, const int size)
 	{
+		const size_t bytes = static_cast<size_t>(size) * sizeof(float);
 		glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_ssbo);
-		glBufferData(GL_SHADER_STORAGE_BUFFER, size * sizeof(float), data, GL_DYNAMIC_DRAW);
+		if (bytes != m_ssboAllocated)
+		{
+			glBufferData(GL_SHADER_STORAGE_BUFFER, bytes, data, GL_DYNAMIC_DRAW);
+			m_ssboAllocated = bytes;
+		}
+		else
+			glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, bytes, data); // no reallocation every frame
 		glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-		GLint ssboSizeLocation = glGetUniformLocation(m_shaderProgram, "ssboSize");
-		glUniform1i(ssboSizeLocation, size);
-		checkOpenGLError();
+		glUniform1i(glGetUniformLocation(m_shaderProgram, "ssboSize"), size);
+		checkOpenGLError("ssbo upload");
 	}
 
 	void Shader::ReleaseShader()
@@ -231,7 +209,8 @@ namespace scGraphics {
 	{
 		std::ifstream file(fileName); // Open the file
 		if (!file.is_open()) { // Check if the file is successfully opened
-			return "";//std::cout("Unable to open the file: " + fileName);
+			std::cout << "OpenGLTest: unable to open shader file " << fileName << std::endl;
+			return "";
 		}
 
 		std::stringstream buffer;

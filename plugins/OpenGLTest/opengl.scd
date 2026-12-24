@@ -30,8 +30,10 @@
 		~width,
 		512,     // keep height fixed -> only for this example, feel free to use different sizes
 		log2(~width/s.options.blockSize), //use parsimoniously. Internally this resolves to pow(2, thisParamValue) * vectorSize >>> so how many vectors will be the backbuffer be made of, in powers of 2
-		(Platform.userExtensionDir++"\\OpenGLTest\\").standardizePath   // put your shaders in the Extensions folder if you use this -> naming is fixed, so use shader.vert, shader.frag and post.vert, post.frag
-
+		\uniforms.kr([0.999,1,1]), // aux1 = damping, aux2 = delta, aux3 = space in shader.frag
+		(Platform.userExtensionDir++"\\OpenGLTest\\").standardizePath,   // put your shaders in the Extensions folder if you use this -> naming is fixed, so use shader.vert, shader.frag and post.vert, post.frag
+		frameRate: SampleRate.ir / BlockSize.ir, // the default: one wave-equation step per audio block (750/s at 48k/64). 0 = as fast as the GPU goes (the reverb then follows the GPU's speed)
+		viewAspect: 4/3 // post.frag is a camera over the water: give the window its own shape (default 0 = the texture's, here 4:1)
 	);
 
 	out.scope;
