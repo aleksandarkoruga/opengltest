@@ -79,7 +79,7 @@ set(OpenGLTest_cpp_files
 
 # OPENGL
 # Linux: libepoxy (GL loader) + X11/GLX for the window; nothing else to install on most desktops.
-# Windows / macOS: glad + GLFW as before, point the cache variables at your copies.
+# Windows: glad + GLFW as before, point the cache variables at your copies.
 if(UNIX AND NOT APPLE)
     set(OPENGLTEST_USE_X11 ON)
     find_package(X11 REQUIRED)

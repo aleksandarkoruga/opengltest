@@ -1,55 +1,61 @@
 class:: OpenGLTest
 summary:: OpenGL render engine
-related:: TODO
-categories:: UGens>TODO
+categories:: UGens>Graphics
 
 description::
 
-OpenGL render engine - for details check code example
+Sends audio to a fragment shader, which renders into a texture and a window, and reads the pixels of the texture back as audio. The shader sees its own last two frames, so it can be a simulation: the default one is a wave equation, a reverb you can watch.
 
+The shader folder has four files with fixed names: code::shader.vert:: and code::shader.frag:: render the texture, code::post.vert:: and code::post.frag:: draw it in the window. They are compiled when the synth starts. Needs OpenGL 4.3.
 
 classmethods::
 
 method::ar
 
-argument::TODO
+argument::input
+Audio sent to the shader, in the buffer code::data[]::.
+argument::gain
+Output gain.
+argument::x
+Horizontal read position in the texture, 0 to 1.
+argument::y
+Vertical read position in the texture, 0 to 1.
+argument::width
+Width of the texture in pixels.
+argument::height
+Height of the texture in pixels.
+argument::nVectors
+The shader sees the last code::2 ** nVectors:: blocks of audio. In the default shader, use code::log2(width / blockSize)::.
+argument::uniformArray
+Control values, code::aux1, aux2, ...:: in both shaders. Default shaders: damping, delta, space, time, two camera angles, and the scale of the water (at 0 it is flat).
+argument::path
+Shader folder. Default: code::Platform.userExtensionDir +/+ "OpenGLTest"::. The folder code::raymarch:: in there is a second set.
+argument::frameRate
+Shader steps per second of audio. Default: one per audio block. 0 is as fast as the GPU goes; the speed of a simulation then depends on the GPU.
+argument::viewAspect
+Width / height of the image in the window. 0 is the shape of the texture.
+argument::fullscreen
+1 starts in fullscreen. On Linux, F, F11 or a double click in the window toggles it, Esc leaves it.
+argument::window
+A link::Classes/Rect:: on the desktop, or nil.
 
-argument::TODO
-
+returns:: Four signals: red, green, blue and alpha at code::(x, y)::, interpolated.
 
 examples::
 
 code::
-
 (
-a={
-	arg amp=1;
-	var out;
-
-	//read horizontally
-	var phasor = [SinOsc.ar(\freqr1.ar(10.0)) + \o1.ar(0.5) * \a1.ar(0.5),\a2.ar(0.5)];
-
-	//args are input, gain, x, y, path
-	//input to shader
-	//x y read out coordinates between 0-1
-	//output gain
-	//path is path to shader folder
-	out=OpenGLTest.ar(amp* SinOsc.ar(\freqw.ar(60)),DC.ar(1),phasor[0],phasor[1],(Platform.userExtensionDir++"\\OpenGLTest\\").standardizePath);
-	out.scope;
-	(out*0.1).tanh.dup;
-
-}.play
+a = {
+	var input = SinOsc.ar(\freq.kr(50)) * 0.5;
+	var out = OpenGLTest.ar(input,
+		x: LFSaw.ar(\readFreq.kr(23)).range(0, 1), y: 0.48, // where the texture is read
+		width: 2048, height: 512, nVectors: 5, // 2**5 blocks of 64 samples = 2048 = width
+		uniformArray: \uniforms.kr([0.999, 1, 1, 0, 0, 0.27, 0.02]),
+		viewAspect: 4/3);
+	LeakDC.ar(out[0] * 0.3).tanh.dup
+}.play;
 )
 
-a.set( \freqw, 60, \amp, 1);
-
-a.set( \freqr1,50.0);
-
-//select portion to read
-a.set(\a1,0.1,\o1,0.1,\a2,0.5)
-
-
-a.free
-
-
+a.set(\uniforms, [0.99, 1, 1, 0, 0.1, 0.3, 0.05]);
+a.free;
 ::

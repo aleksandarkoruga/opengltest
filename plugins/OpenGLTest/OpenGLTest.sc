@@ -20,7 +20,7 @@
 //                `uniform vec2 texResolution`. Set when the synth starts.
 // fullscreen:    1 = open fullscreen (on the monitor the window opens on).
 // window:        Rect(x, y, width, height) on the desktop, e.g. on the projector; nil = default.
-//                In the window: F, F11 or a double click toggles fullscreen, Esc leaves it.
+//                In the window (Linux): F, F11 or a double click toggles fullscreen, Esc leaves it.
 OpenGLTest : MultiOutUGen {
 	*ar { |input, gain = 1.0, x = 0.5, y = 0.5, width = 512, height = 512, nVectors = 5, uniformArray, path, frameRate, viewAspect = 0, fullscreen = 0, window|
 		var uniforms = uniformArray.dereference.asArray.flat;
